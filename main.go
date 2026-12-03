@@ -10,7 +10,10 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"github.com/google/uuid"
+	"github.com/joho/godotenv"
 	"github.com/queueunit/chirpy/internal/database"
 
 	_ "github.com/lib/pq"
@@ -49,6 +52,17 @@ func (cfg *apiConfig) handlerMetrics(w http.ResponseWriter, r *http.Request) {
 // handlerReset resets the fileserverHits counter back to 0.
 func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 	cfg.fileserverHits.Store(0)
+	priveledge := os.Getenv("PLATFORM")
+	if priveledge != "dev" {
+		respondWithError(w, http.StatusForbidden, "Requires dev priveledges")
+		return
+	}
+
+	err := cfg.db.DeleteUsers(r.Context())
+	if err != nil {
+		respondWithError(w, http.StatusInternalServerError, "Could not delete users")
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -126,11 +140,47 @@ func respondWithError(w http.ResponseWriter, code int, msg string) {
 	})
 }
 
+func (cfg *apiConfig) handlerUser(w http.ResponseWriter, r *http.Request) {
+	type parameters struct {
+		Email string `json:"email"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := parameters{}
+	err := decoder.Decode(&params)
+	if err != nil {
+		respondWithError(w, http.StatusBadRequest, "Something went wrong")
+		return
+	}
+
+	if params.Email == "" {
+		respondWithError(w, http.StatusBadRequest, "Email is required")
+		return
+	}
+
+	user, err := cfg.db.CreateUser(r.Context(), database.CreateUserParams{
+		ID:        uuid.New(),
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+		Email:     params.Email,
+	})
+
+	if err != nil {
+		respondWithError(w, http.StatusBadRequest, fmt.Sprint(err))
+		return
+	}
+
+	respondWithJSON(w, http.StatusCreated, user)
+
+}
+
 func main() {
 	const filepathRoot = "."
 	const port = "8080"
+	godotenv.Load()
 
 	dbURL := os.Getenv("DB_URL")
+	fmt.Println(dbURL)
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		log.Fatal("Could not open database: %v", err)
@@ -149,6 +199,7 @@ func main() {
 	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerMetrics)
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
 	mux.HandleFunc("POST /api/validate_chirp", apiCfg.handlerValidate)
+	mux.HandleFunc("POST /api/users", apiCfg.handlerUser)
 
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
