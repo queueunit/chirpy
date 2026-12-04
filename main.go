@@ -69,7 +69,8 @@ func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 // For validating chirps, utilizes two helpers respondWithError & respondWithJSON
 func (cfg *apiConfig) handlerValidate(w http.ResponseWriter, r *http.Request) {
 	type parameters struct {
-		Body string `json:"body"`
+		Body    string    `json:"body"`
+		User_id uuid.UUID `json:"user_id"`
 	}
 
 	type returnVals struct {
@@ -91,9 +92,19 @@ func (cfg *apiConfig) handlerValidate(w http.ResponseWriter, r *http.Request) {
 
 	clean := cleanChirp(params.Body)
 
-	respondWithJSON(w, http.StatusOK, returnVals{
-		Cleanedbody: clean,
+	chirp, err := cfg.db.CreateChirp(r.Context(), database.CreateChirpParams{
+		ID:        uuid.New(),
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+		Body:      clean,
+		UserID:    params.User_id,
 	})
+
+	if err != nil {
+		respondWithError(w, http.StatusBadRequest, "Could not create chirp")
+	}
+
+	respondWithJSON(w, http.StatusCreated, chirp)
 }
 
 func cleanChirp(chirp string) string {
@@ -198,7 +209,7 @@ func main() {
 	// Register metrics and reset endpoints
 	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerMetrics)
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerReset)
-	mux.HandleFunc("POST /api/validate_chirp", apiCfg.handlerValidate)
+	mux.HandleFunc("POST /api/chirps", apiCfg.handlerValidate)
 	mux.HandleFunc("POST /api/users", apiCfg.handlerUser)
 
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
