@@ -23,6 +23,7 @@ import (
 type apiConfig struct {
 	fileserverHits atomic.Int32
 	db             *database.Queries
+	jwtSecret      string
 }
 
 // middlewareMetricsInc increments the fileserverHits counter on every request
@@ -83,6 +84,18 @@ func (cfg *apiConfig) handlerValidate(w http.ResponseWriter, r *http.Request) {
 	err := decoder.Decode(&params)
 	if err != nil {
 		respondWithError(w, http.StatusBadRequest, "Something went wrong")
+		return
+	}
+
+	bearerToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		respondWithError(w, http.StatusInternalServerError, "Could not find Bearer token")
+		return
+	}
+
+	_, err = auth.ValidateJWT(bearerToken, cfg.jwtSecret)
+	if err != nil {
+		respondWithError(w, http.StatusUnauthorized, "Could not validate token")
 		return
 	}
 
@@ -224,8 +237,9 @@ func (cfg *apiConfig) handlerUser(w http.ResponseWriter, r *http.Request) {
 
 func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 	type parameters struct {
-		Password string `json:"password"`
-		Email    string `json:"email"`
+		Password         string        `json:"password"`
+		Email            string        `json:"email"`
+		ExpiresInSeconds time.Duration `json:"time_in_seconds"`
 	}
 
 	type response struct {
@@ -233,6 +247,7 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 		CreatedAt time.Time `json:"created_at"`
 		UpdatedAt time.Time `json:"updated_at"`
 		Email     string    `json:"email"`
+		Token     string    `json:"token"`
 	}
 
 	decoder := json.NewDecoder(r.Body)
@@ -241,6 +256,10 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		respondWithError(w, http.StatusBadRequest, "Something went wrong")
 		return
+	}
+
+	if params.ExpiresInSeconds == 0 || params.ExpiresInSeconds > time.Hour {
+		params.ExpiresInSeconds = time.Hour
 	}
 
 	if params.Password == "" {
@@ -271,11 +290,17 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if pwMatch == true {
+		tok, err := auth.MakeJWT(user.ID, cfg.jwtSecret, params.ExpiresInSeconds)
+		if err != nil {
+			respondWithError(w, http.StatusInternalServerError, "Could not generate token")
+			return
+		}
 		respondWithJSON(w, http.StatusOK, response{
 			ID:        user.ID,
 			CreatedAt: user.CreatedAt,
 			UpdatedAt: user.UpdatedAt,
 			Email:     user.Email,
+			Token:     tok,
 		})
 	}
 
@@ -287,6 +312,7 @@ func main() {
 	godotenv.Load()
 
 	dbURL := os.Getenv("DB_URL")
+	JWT_Secret := os.Getenv("SECRET")
 	fmt.Println(dbURL)
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
@@ -294,7 +320,7 @@ func main() {
 	}
 	dbQueries := database.New(db)
 
-	apiCfg := &apiConfig{db: dbQueries}
+	apiCfg := &apiConfig{db: dbQueries, jwtSecret: JWT_Secret}
 
 	mux := http.NewServeMux()
 
