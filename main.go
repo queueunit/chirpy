@@ -68,6 +68,74 @@ func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+func (cfg *apiConfig) handlerRefresh(w http.ResponseWriter, r *http.Request) {
+
+	type response struct {
+		Token string `json:"token"`
+	}
+
+	refreshToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		respondWithError(w, http.StatusUnauthorized, "Could not parse Refresh token")
+		return
+	}
+
+	tokenInfo, err := cfg.db.GetUserFromRefreshToken(r.Context(), refreshToken)
+	if err != nil {
+		respondWithError(w, http.StatusUnauthorized, "Could not find Refresh token")
+		return
+	}
+
+	if !tokenInfo.ExpiresAt.Valid || time.Now().After(tokenInfo.ExpiresAt.Time) {
+		respondWithError(w, http.StatusUnauthorized, "Token has expired")
+		return
+	}
+
+	if tokenInfo.RevokedAt.Valid && time.Now().After(tokenInfo.RevokedAt.Time) {
+		respondWithError(w, http.StatusUnauthorized, "Token has been revoked")
+		return
+	}
+
+	newToken, err := auth.MakeJWT(tokenInfo.Userid, cfg.jwtSecret, time.Hour)
+	if err != nil {
+		respondWithError(w, http.StatusUnauthorized, "Could not create JWT token")
+		return
+	}
+
+	respondWithJSON(w, http.StatusOK, response{
+		Token: newToken,
+	})
+
+}
+
+func (cfg *apiConfig) handlerRevoke(w http.ResponseWriter, r *http.Request) {
+
+	refreshToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		respondWithError(w, http.StatusUnauthorized, "Could not parse Refresh token")
+		return
+	}
+
+	queryToken, err := cfg.db.RevokeRefreshToken(r.Context(), database.RevokeRefreshTokenParams{
+		RevokedAt: sql.NullTime{
+			Time:  time.Now(),
+			Valid: true,
+		},
+		Token: refreshToken,
+	})
+	if err != nil {
+		respondWithError(w, http.StatusBadRequest, "Could not execute revoke query")
+		return
+	}
+
+	if queryToken == (database.RefreshToken{}) {
+		respondWithError(w, http.StatusNotFound, "Refresh token not found")
+		return
+	}
+
+	respondWithJSON(w, http.StatusNoContent, struct{}{})
+}
+
 // For validating chirps, utilizes two helpers respondWithError & respondWithJSON
 func (cfg *apiConfig) handlerValidate(w http.ResponseWriter, r *http.Request) {
 	type parameters struct {
@@ -93,7 +161,7 @@ func (cfg *apiConfig) handlerValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = auth.ValidateJWT(bearerToken, cfg.jwtSecret)
+	userID, err := auth.ValidateJWT(bearerToken, cfg.jwtSecret)
 	if err != nil {
 		respondWithError(w, http.StatusUnauthorized, "Could not validate token")
 		return
@@ -111,7 +179,7 @@ func (cfg *apiConfig) handlerValidate(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
 		Body:      clean,
-		UserID:    params.User_id,
+		UserID:    userID,
 	})
 
 	if err != nil {
@@ -237,9 +305,8 @@ func (cfg *apiConfig) handlerUser(w http.ResponseWriter, r *http.Request) {
 
 func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 	type parameters struct {
-		Password         string        `json:"password"`
-		Email            string        `json:"email"`
-		ExpiresInSeconds time.Duration `json:"time_in_seconds"`
+		Password string `json:"password"`
+		Email    string `json:"email"`
 	}
 
 	type response struct {
@@ -248,6 +315,7 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt time.Time `json:"updated_at"`
 		Email     string    `json:"email"`
 		Token     string    `json:"token"`
+		Refresh   string    `json:"refresh_token"`
 	}
 
 	decoder := json.NewDecoder(r.Body)
@@ -256,10 +324,6 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		respondWithError(w, http.StatusBadRequest, "Something went wrong")
 		return
-	}
-
-	if params.ExpiresInSeconds == 0 || params.ExpiresInSeconds > time.Hour {
-		params.ExpiresInSeconds = time.Hour
 	}
 
 	if params.Password == "" {
@@ -290,16 +354,28 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if pwMatch == true {
-		tok, err := auth.MakeJWT(user.ID, cfg.jwtSecret, params.ExpiresInSeconds)
+		tok, err := auth.MakeJWT(user.ID, cfg.jwtSecret, time.Hour)
 		if err != nil {
 			respondWithError(w, http.StatusInternalServerError, "Could not generate token")
 			return
 		}
+		refreshToken := auth.MakeRefreshToken()
+
+		cfg.db.CreateRefreshToken(r.Context(), database.CreateRefreshTokenParams{
+			Token:     refreshToken,
+			CreatedAt: time.Now(),
+			UpdatedAt: time.Now(),
+			UserID:    user.ID,
+			ExpiresAt: sql.NullTime{Time: time.Now().Add(60 * 24 * time.Hour), Valid: true},
+			RevokedAt: sql.NullTime{},
+		})
+
 		respondWithJSON(w, http.StatusOK, response{
 			ID:        user.ID,
 			CreatedAt: user.CreatedAt,
 			UpdatedAt: user.UpdatedAt,
 			Email:     user.Email,
+			Refresh:   refreshToken,
 			Token:     tok,
 		})
 	}
@@ -336,6 +412,8 @@ func main() {
 	mux.HandleFunc("GET /api/chirps/{id}", apiCfg.handlerGetChirp)
 	mux.HandleFunc("POST /api/users", apiCfg.handlerUser)
 	mux.HandleFunc("POST /api/login", apiCfg.handlerLogin)
+	mux.HandleFunc("POST /api/refresh", apiCfg.handlerRefresh)
+	mux.HandleFunc("POST /api/revoke", apiCfg.handlerRevoke)
 
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
