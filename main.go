@@ -24,6 +24,7 @@ type apiConfig struct {
 	fileserverHits atomic.Int32
 	db             *database.Queries
 	jwtSecret      string
+	polkaKey       string
 }
 
 // middlewareMetricsInc increments the fileserverHits counter on every request
@@ -265,6 +266,25 @@ func (cfg *apiConfig) handlerUpdateUser(w http.ResponseWriter, r *http.Request) 
 }
 
 func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, r *http.Request) {
+
+	s := r.URL.Query().Get("author_id")
+	if s != "" {
+		authorID, err := uuid.Parse(s)
+		if err != nil {
+			respondWithError(w, http.StatusBadRequest, "Invalid author id")
+			return
+		}
+
+		authorChirps, err := cfg.db.GetChirpsByAuthor(r.Context(), authorID)
+		if err != nil {
+			respondWithError(w, http.StatusInternalServerError, "Could not get chirps")
+			return
+		}
+
+		respondWithJSON(w, http.StatusOK, authorChirps)
+		return
+	}
+
 	chirps, err := cfg.db.GetChirps(r.Context())
 	if err != nil {
 		respondWithError(w, http.StatusInternalServerError, "Could not fetch chirps")
@@ -332,6 +352,7 @@ func (cfg *apiConfig) handlerDeleteChirp(w http.ResponseWriter, r *http.Request)
 	}
 
 	respondWithJSON(w, http.StatusNoContent, struct{}{})
+	return
 
 }
 
@@ -486,6 +507,54 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 
 }
 
+func (cfg *apiConfig) handlerPolkaUpgrade(w http.ResponseWriter, r *http.Request) {
+
+	apiKey, err := auth.GetAPIKey(r.Header)
+	if err != nil {
+		respondWithError(w, http.StatusBadRequest, "Need ApiKey in Authorization header")
+		return
+	}
+
+	if apiKey != cfg.polkaKey {
+		respondWithError(w, http.StatusUnauthorized, "Incorrect API key")
+		return
+	}
+
+	type parameters struct {
+		Event string `json:"event"`
+		Data  struct {
+			UserID uuid.UUID `json:"user_id"`
+		} `json:"data"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := parameters{}
+	err = decoder.Decode(&params)
+	if err != nil {
+		respondWithError(w, http.StatusBadRequest, "Something went wrong")
+		return
+	}
+
+	if params.Event != "user.upgraded" {
+		respondWithError(w, http.StatusNoContent, "Event must be user.upgraded")
+		return
+	}
+
+	updatedUser, err := cfg.db.MakeUserRed(r.Context(), params.Data.UserID)
+	if err != nil {
+		respondWithError(w, http.StatusInternalServerError, "Could not update user")
+		return
+	}
+
+	if updatedUser.ID == uuid.Nil {
+		respondWithError(w, http.StatusNotFound, "User not found")
+		return
+	} else {
+		respondWithJSON(w, http.StatusNoContent, "User upgraded to red")
+	}
+
+}
+
 func main() {
 	const filepathRoot = "."
 	const port = "8080"
@@ -493,6 +562,7 @@ func main() {
 
 	dbURL := os.Getenv("DB_URL")
 	JWT_Secret := os.Getenv("SECRET")
+	PolkaString := os.Getenv("POLKA_KEY")
 	fmt.Println(dbURL)
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
@@ -500,7 +570,7 @@ func main() {
 	}
 	dbQueries := database.New(db)
 
-	apiCfg := &apiConfig{db: dbQueries, jwtSecret: JWT_Secret}
+	apiCfg := &apiConfig{db: dbQueries, jwtSecret: JWT_Secret, polkaKey: PolkaString}
 
 	mux := http.NewServeMux()
 
