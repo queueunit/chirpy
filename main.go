@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -267,6 +268,12 @@ func (cfg *apiConfig) handlerUpdateUser(w http.ResponseWriter, r *http.Request) 
 
 func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, r *http.Request) {
 
+	sortQuery := r.URL.Query().Get("sort")
+	sortValue := "asc"
+	if sortQuery == "desc" {
+		sortValue = "desc"
+	}
+
 	s := r.URL.Query().Get("author_id")
 	if s != "" {
 		authorID, err := uuid.Parse(s)
@@ -281,6 +288,12 @@ func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if sortValue == "asc" {
+			sort.Slice(authorChirps, func(i, j int) bool { return authorChirps[i].CreatedAt.Before(authorChirps[j].CreatedAt) })
+		} else {
+			sort.Slice(authorChirps, func(i, j int) bool { return authorChirps[i].CreatedAt.After(authorChirps[j].CreatedAt) })
+		}
+
 		respondWithJSON(w, http.StatusOK, authorChirps)
 		return
 	}
@@ -291,6 +304,11 @@ func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sortValue == "asc" {
+		sort.Slice(chirps, func(i, j int) bool { return chirps[i].CreatedAt.Before(chirps[j].CreatedAt) })
+	} else {
+		sort.Slice(chirps, func(i, j int) bool { return chirps[i].CreatedAt.After(chirps[j].CreatedAt) })
+	}
 	respondWithJSON(w, http.StatusOK, chirps)
 }
 
